@@ -14,6 +14,13 @@ const (
 	batidosDeviceDetailPath = "/coffee/newThird/device/detail/"
 	batidosDeviceGoodsPath  = "/coffee/newThird/goods/deviceGoodsDetail/"
 	batidosDeviceTypeID     = "dt-1"
+
+	BatidosOpCampaign = "campaign"
+	BatidosOpProduce  = "produce"
+
+	batidosStatusFailed     = 0
+	batidosStatusInProgress = 1
+	batidosStatusCompleted  = 2
 )
 
 type batidosCode struct {
@@ -21,9 +28,10 @@ type batidosCode struct {
 	goodsID  string
 	deviceID string
 	deviceNo string
-	orderNo  string
-	status   int
-	used     bool
+	orderNo   string
+	notifyURL string
+	status    int
+	used      bool
 }
 
 type batidosDeviceState struct {
@@ -42,6 +50,10 @@ type Batidos struct {
 	codes   map[string]*batidosCode
 	devices map[string]*batidosDeviceState
 	goods   map[string][]batidos.DeviceGoods
+
+	behavior  Behavior
+	faults    faults
+	callbacks *callbackSender
 }
 
 func NewBatidos(key, secret string) *Batidos {
@@ -51,7 +63,116 @@ func NewBatidos(key, secret string) *Batidos {
 		codes:   make(map[string]*batidosCode),
 		devices: make(map[string]*batidosDeviceState),
 		goods:   make(map[string][]batidos.DeviceGoods),
+
+		behavior:  Behavior{Outcome: OutcomeManual},
+		callbacks: newCallbackSender(),
 	}
+}
+
+func (g *Batidos) SetBehavior(behavior Behavior) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.behavior = behavior
+}
+
+func (g *Batidos) FailNext(op string, mode FaultMode, count int) {
+	g.faults.push(op, mode, count)
+}
+
+func (g *Batidos) Callbacks() []CallbackDelivery {
+	return g.callbacks.Deliveries()
+}
+
+func (g *Batidos) WaitCallbacks() {
+	g.callbacks.Wait()
+}
+
+func (g *Batidos) CodeStatus(code string) (int, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	c, ok := g.codes[code]
+	if !ok {
+		return 0, false
+	}
+	return c.status, true
+}
+
+func (g *Batidos) RedeemedCodes() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	return g.orders
+}
+
+func (g *Batidos) SendCallback(code string) (CallbackDelivery, error) {
+	g.mu.Lock()
+	c, ok := g.codes[code]
+	if !ok {
+		g.mu.Unlock()
+		return CallbackDelivery{}, fmt.Errorf("el código de canje %q no existe en el falso de batidos", code)
+	}
+	target, body := c.notifyURL, batidosCallbackBody(c)
+	g.mu.Unlock()
+
+	if target == "" {
+		return CallbackDelivery{}, fmt.Errorf("la campaña del código %q se creó sin notifyUrl", code)
+	}
+	return g.callbacks.post(target, body), nil
+}
+
+func batidosCallbackBody(c *batidosCode) map[string]any {
+	return map[string]any{
+		"deviceId": c.deviceID,
+		"code":     c.code,
+		"goodsId":  c.goodsID,
+		"status":   c.status,
+		"orderNo":  c.orderNo,
+	}
+}
+
+func (g *Batidos) scheduleOutcomeLocked(c *batidosCode) {
+	behavior := g.behavior
+	if behavior.Outcome == OutcomeManual || behavior.Outcome == "" {
+		return
+	}
+
+	code := c.code
+	g.callbacks.later(behavior.Delay, func() {
+		g.mu.Lock()
+		switch behavior.Outcome {
+		case OutcomeDelivered, OutcomeLost:
+			c.status = batidosStatusCompleted
+		case OutcomeFailed:
+			c.status = batidosStatusFailed
+		case OutcomeStuck:
+			c.status = batidosStatusInProgress
+		}
+		g.mu.Unlock()
+
+		if behavior.Outcome == OutcomeLost {
+			return
+		}
+
+		sends := 1
+		if behavior.Duplicate {
+			sends = 2
+		}
+		for i := 0; i < sends; i++ {
+			_, _ = g.SendCallback(code)
+		}
+	})
+}
+
+func respondBatidosFault(w http.ResponseWriter, mode FaultMode) {
+	if mode == FaultReject {
+		respondBatidos(w, http.StatusBadRequest, 40010, "rechazo simulado por el falso", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte("falla simulada por el falso"))
 }
 
 func (g *Batidos) SetDeviceOffline(deviceID string) {
@@ -208,12 +329,23 @@ func (g *Batidos) submitCampaign(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fault, faulted := g.faults.take(BatidosOpCampaign)
+	if faulted && fault != FaultLostResponse {
+		respondBatidosFault(w, fault)
+		return
+	}
+
 	g.mu.Lock()
 	g.next++
 	code := fmt.Sprintf("%06d", g.next)
-	g.codes[code] = &batidosCode{code: code, goodsID: goodsID}
+	g.codes[code] = &batidosCode{code: code, goodsID: goodsID, notifyURL: req.NotifyURL}
 	activeNo := fmt.Sprintf("AD%06d", g.next)
 	g.mu.Unlock()
+
+	if faulted {
+		respondBatidosFault(w, fault)
+		return
+	}
 
 	respondBatidos(w, http.StatusOK, 200, "操作成功", map[string]any{
 		"exchangeCodes": []string{code},
@@ -245,6 +377,12 @@ func (g *Batidos) produceCoffee(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	fault, faulted := g.faults.take(BatidosOpProduce)
+	if faulted && fault != FaultLostResponse {
+		respondBatidosFault(w, fault)
+		return
+	}
+
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -264,10 +402,17 @@ func (g *Batidos) produceCoffee(w http.ResponseWriter, r *http.Request) {
 
 	g.orders++
 	c.used = true
-	c.status = 1
+	c.status = batidosStatusInProgress
 	c.deviceID = req.DeviceID
 	c.deviceNo = req.DeviceNo
 	c.orderNo = fmt.Sprintf("A%06d", g.orders)
+
+	g.scheduleOutcomeLocked(c)
+
+	if faulted {
+		respondBatidosFault(w, fault)
+		return
+	}
 
 	respondBatidos(w, http.StatusOK, 200, "操作成功", true)
 }

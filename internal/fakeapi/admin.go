@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"time"
 
 	"compras-remotas/internal/dispenser/batidos"
 	"compras-remotas/internal/dispenser/snacks"
@@ -26,6 +27,12 @@ const (
 	adminSnacksDevicePath      = "/admin/snacks/device"
 	adminSnacksSlotPath        = "/admin/snacks/slot"
 	adminSnacksOrderPath       = "/admin/snacks/order"
+	adminBatidosBehaviorPath   = "/admin/batidos/behavior"
+	adminBatidosFailPath       = "/admin/batidos/fail"
+	adminBatidosCallbackPath   = "/admin/batidos/callback"
+	adminSnacksBehaviorPath    = "/admin/snacks/behavior"
+	adminSnacksFailPath        = "/admin/snacks/fail"
+	adminSnacksCallbackPath    = "/admin/snacks/callback"
 	adminMPPayPath             = "/admin/mercadopago/pay"
 	adminMPExpirePath          = "/admin/mercadopago/expire"
 	adminMPNotifyPath          = "/admin/mercadopago/notify"
@@ -60,6 +67,18 @@ func (a *adminHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		a.setSnacksSlot(w, r)
 	case adminSnacksOrderPath:
 		a.setSnacksOrder(w, r)
+	case adminBatidosBehaviorPath:
+		a.setBehavior(w, r, a.batidos.SetBehavior)
+	case adminSnacksBehaviorPath:
+		a.setBehavior(w, r, a.snacks.SetBehavior)
+	case adminBatidosFailPath:
+		a.failBatidos(w, r)
+	case adminSnacksFailPath:
+		a.failSnacks(w, r)
+	case adminBatidosCallbackPath:
+		a.sendBatidosCallback(w, r)
+	case adminSnacksCallbackPath:
+		a.sendSnacksCallback(w, r)
 	case adminMPPayPath:
 		a.mpAction(w, r, func(ref string, body mpAdminBody) (string, error) { return a.mp.Pay(ref, body.AmountCents) })
 	case adminMPExpirePath:
@@ -310,6 +329,161 @@ func (a *adminHandler) setSnacksOrder(w http.ResponseWriter, r *http.Request) {
 
 	a.snacks.SetOrderStatus(*body.Status, *body.Name)
 	respondAdminOK(w)
+}
+
+type behaviorBody struct {
+	Outcome   string `json:"outcome"`
+	DelayMS   int    `json:"delay_ms"`
+	Duplicate bool   `json:"duplicate"`
+}
+
+func (a *adminHandler) setBehavior(w http.ResponseWriter, r *http.Request, apply func(Behavior)) {
+	body, ok := decodeAdmin[behaviorBody](w, r)
+	if !ok {
+		return
+	}
+
+	outcome, err := ParseOutcome(body.Outcome)
+	if err != nil {
+		respondAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	if body.DelayMS < 0 {
+		respondAdminError(w, http.StatusBadRequest, "delay_ms no puede ser negativo")
+		return
+	}
+
+	apply(Behavior{Outcome: outcome, Delay: time.Duration(body.DelayMS) * time.Millisecond, Duplicate: body.Duplicate})
+	respondAdminOK(w)
+}
+
+type faultBody struct {
+	Op    string `json:"op"`
+	Mode  string `json:"mode"`
+	Count int    `json:"count"`
+}
+
+func parseFault(body faultBody) (FaultMode, int, error) {
+	mode, err := ParseFaultMode(body.Mode)
+	if err != nil {
+		return "", 0, err
+	}
+
+	count := body.Count
+	if count == 0 {
+		count = 1
+	}
+	if count < 0 {
+		return "", 0, errors.New("count no puede ser negativo")
+	}
+
+	return mode, count, nil
+}
+
+func (a *adminHandler) failBatidos(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeAdmin[faultBody](w, r)
+	if !ok {
+		return
+	}
+
+	if body.Op != BatidosOpCampaign && body.Op != BatidosOpProduce {
+		respondAdminError(w, http.StatusBadRequest, fmt.Sprintf("op debe ser %q o %q", BatidosOpCampaign, BatidosOpProduce))
+		return
+	}
+
+	mode, count, err := parseFault(body)
+	if err != nil {
+		respondAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.batidos.FailNext(body.Op, mode, count)
+	respondAdminOK(w)
+}
+
+func (a *adminHandler) failSnacks(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeAdmin[faultBody](w, r)
+	if !ok {
+		return
+	}
+
+	if body.Op != "" && body.Op != SnacksOpShipment {
+		respondAdminError(w, http.StatusBadRequest, fmt.Sprintf("op debe ser %q o vacío", SnacksOpShipment))
+		return
+	}
+
+	mode, count, err := parseFault(body)
+	if err != nil {
+		respondAdminError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
+	a.snacks.FailNext(mode, count)
+	respondAdminOK(w)
+}
+
+type batidosCallbackAdminBody struct {
+	Code string `json:"code"`
+}
+
+func (a *adminHandler) sendBatidosCallback(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeAdmin[batidosCallbackAdminBody](w, r)
+	if !ok {
+		return
+	}
+
+	if body.Code == "" {
+		respondAdminError(w, http.StatusBadRequest, "hace falta el código de canje (code)")
+		return
+	}
+
+	delivery, err := a.batidos.SendCallback(body.Code)
+	if err != nil {
+		respondAdminError(w, http.StatusConflict, err.Error())
+		return
+	}
+
+	respondAdmin(w, http.StatusOK, map[string]any{"ok": true, "callback": deliveryPayload(delivery)})
+}
+
+type snacksCallbackAdminBody struct {
+	PaymentOrderID string `json:"payment_order_id"`
+	Status         *int   `json:"status"`
+	Reason         string `json:"reason"`
+}
+
+func (a *adminHandler) sendSnacksCallback(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeAdmin[snacksCallbackAdminBody](w, r)
+	if !ok {
+		return
+	}
+
+	if body.PaymentOrderID == "" {
+		respondAdminError(w, http.StatusBadRequest, "hace falta el id de la orden (payment_order_id)")
+		return
+	}
+
+	if body.Status == nil {
+		respondAdminError(w, http.StatusBadRequest, "hace falta el resultado del despacho (status: 1 entregado, 0 fallido)")
+		return
+	}
+
+	delivery, err := a.snacks.SendCallback(body.PaymentOrderID, *body.Status, body.Reason)
+	if err != nil {
+		respondAdminError(w, http.StatusConflict, err.Error())
+		return
+	}
+
+	respondAdmin(w, http.StatusOK, map[string]any{"ok": true, "callback": deliveryPayload(delivery)})
+}
+
+func deliveryPayload(delivery CallbackDelivery) map[string]any {
+	payload := map[string]any{"sent": delivery.Error == "", "http_status": delivery.HTTPStatus}
+	if delivery.Error != "" {
+		payload["error"] = delivery.Error
+	}
+	return payload
 }
 
 type mpAdminBody struct {
