@@ -35,9 +35,18 @@ Binarios principales:
 ### 1. Compilar y verificar el código
 
 ```bash
-go test ./...   # en main no hay tests: los 71 archivos *_test.go viven en la rama archive/tests
+go test ./...   # en main no hay tests: los *_test.go viven en la rama archive/tests
 go vet ./...
 go build ./...
+```
+
+#### Suite de punta a punta (en `archive/tests`)
+
+`cmd/api/e2e_test.go` levanta el backend completo, armado igual que en producción (`buildApp`, con la configuración validada por `config.Load`), contra los falsos de Batidos, Snacks, Mercado Pago y Telegram, con plazos acortados (plazo por línea de 1 s, barrido cada 100 ms). Recorre el circuito real: QR, webhook firmado, despacho, callbacks de las máquinas, barrido y avisos a soporte. Cubre combo entregado, fallas de cada máquina, callbacks perdidos, duplicados y tardíos, máquina trabada, respuestas perdidas sin doble despacho, rechazos con reintento, chequeo previo, monto distinto, QR vencido con y sin webhook, webhook de Mercado Pago perdido o repetido e idempotencia por `client_key`. Tarda unos 3 s.
+
+```bash
+go test ./cmd/api -run E2E -v
+TEST_DATABASE_URL="postgres://..." go test ./cmd/api -run E2E   # misma suite contra Postgres
 ```
 
 ### 2. Preparar configuración y catálogo locales
@@ -64,6 +73,8 @@ go run ./cmd/fakeapi
 # Administración    -> http://127.0.0.1:9403 (sólo POST, sólo loopback)
 # Mercado Pago falso -> http://127.0.0.1:9404 (Orders API: crear, consultar, cancelar)
 ```
+
+Las máquinas simuladas terminan solas y avisan por callback como las reales: `-batidos-outcome` y `-snacks-outcome` eligen qué pasa tras el despacho (`delivered` por defecto, `failed`, `stuck` (se queda preparando), `lost` (entrega pero el callback se pierde) o `manual` (no hace nada hasta que lo muevas por administración)), y `-callback-delay` cuánto tarda (3 s por defecto). Batidos avisa al `notifyUrl` de la campaña, que arma la API con `PUBLIC_BASE_URL`; Snacks necesita `-snacks-callback-url http://127.0.0.1:8080/callbacks/snacks/<secreto>`. El Telegram falso escucha en `127.0.0.1:9405` (`-telegram-addr`): con `TELEGRAM_BASE_URL=http://127.0.0.1:9405` los avisos no llegan al grupo real.
 
 Por defecto `cmd/fakeapi` siembra el producto `goods-1` (`-batidos-goods`) en el dispositivo `dev-e2e-1` (`-batidos-device`), y snacks arranca con el dispositivo `snacks-dev-1` y stock en `prod_snack_1` / `prod_snack_2`. Pasa `-batidos-goods ""` si prefieres empezar con el catálogo de batidos vacío y cargarlo por la API de administración.
 
@@ -110,6 +121,11 @@ Todas las rutas aceptan únicamente `POST` con JSON sin campos desconocidos y re
 | `/admin/snacks/device` | `{"online":true,"sell_status":1,"fault_state":0,"lock_type":0,"stockout_state":0}` | Actualiza sólo los campos presentes |
 | `/admin/snacks/slot` | `{"slot_no":"1","stock":5,"slot_status":1}` | Ajusta stock y/o estado de una ranura |
 | `/admin/snacks/order` | `{"status":1,"name":"…"}` o `{"empty":true}` | Cambia lo que informa la página de órdenes o la vacía |
+| `/admin/batidos/behavior` y `/admin/snacks/behavior` | `{"outcome":"failed","delay_ms":500,"duplicate":false}` | Cambia qué hace la máquina con los próximos despachos (`duplicate` manda cada callback dos veces) |
+| `/admin/batidos/fail` | `{"op":"produce","mode":"lost_response","count":1}` | Hace fallar los próximos `count` pedidos de `campaign` o `produce`: `reject` (rechazo de negocio), `error` (500 sin actuar) o `lost_response` (actúa y responde 500) |
+| `/admin/snacks/fail` | `{"mode":"reject","count":1}` | Lo mismo para el despacho remoto de snacks |
+| `/admin/batidos/callback` | `{"code":"000001"}` | Envía ahora el callback del código con su estado actual (combinalo con `/advance` para un aviso tardío) |
+| `/admin/snacks/callback` | `{"payment_order_id":"<order_id>","status":1,"reason":""}` | Envía ahora el callback de snacks (`1` entregado, `0` fallido) |
 | `/admin/mercadopago/pay` | `{"order":"<ORD… o order_id>","amount_cents":150050}` | Marca pagada y envía webhook firmado (`amount_cents` opcional; un valor distinto simula monto incorrecto) |
 | `/admin/mercadopago/expire` | `{"order":"…"}` | Expira una orden `created` y envía webhook |
 | `/admin/mercadopago/notify` | `{"order":"…"}` | Reenvía el webhook con el estado actual y un nuevo `x-request-id` |

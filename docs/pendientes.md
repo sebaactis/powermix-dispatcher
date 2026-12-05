@@ -33,6 +33,7 @@ Para cómo funciona el sistema consulta [arquitectura.md](arquitectura.md); para
 | **`fakeapi` no vuelve a poner batidos `online`** | Los endpoints de administración de batidos responden 501 si se pasa `false` | Chica |
 | **Orden sin QR queda `pending_payment`** | Si `RequestQR` falla (502) y la tablet no reintenta, no tiene cobro que el barrido cancele | Chica |
 | **Cabecera de orden desfasada de sus líneas** | Si `refreshOrderStatus` agota sus 3 intentos y el ganador derivó sin ver la última línea, la orden puede quedar en `dispatching` con todas las líneas cerradas; el barrido no la toma y no sale el aviso. Arreglo: que el barrido repare cabeceras que no coinciden con sus líneas | Media |
+| **El catálogo acepta combos que el chequeo previo rechaza** | Un combo con dos ítems de la misma máquina (p. ej. batido + dos snacks) pasa `catalog.LoadFile`, pero `preflight` exige exactamente uno de cada máquina y `POST /orders` responde `500`. Arreglo: validarlo al cargar el catálogo o soportar varias líneas por máquina (ojo: snacks recibiría dos despachos con el mismo `PaymentOrderId`) | Chica |
 | **Aviso perdido tras 3 fallos de Telegram** | Queda en `ERROR` en el log y se registra en `notification_sent` sin reintento posterior | Media |
 
 ---
@@ -50,7 +51,8 @@ Para cómo funciona el sistema consulta [arquitectura.md](arquitectura.md); para
 
 ## D. Qué falta verificar (y qué sí está verificado)
 
-- **No verificado en entornos reales**: llamadas a servidores reales de Batidos y Snacks; mapeo de estados/webhooks contra sandbox real de Mercado Pago; recuperación de webhook perdido en circuito E2E completo; prueba E2E automatizada (hoy sólo manual contra `cmd/fakeapi`).
+- **No verificado en entornos reales**: llamadas a servidores reales de Batidos y Snacks y mapeo de estados/webhooks contra sandbox real de Mercado Pago. La forma de los callbacks que emiten los falsos sale de la documentación de cada proveedor, no de una captura real.
+- **Sí verificado contra los falsos**: la suite de punta a punta `cmd/api/e2e_test.go` (en `archive/tests`) recorre el circuito completo con el armado de producción, incluida la recuperación de un webhook perdido. Todavía no se corrió con `TEST_DATABASE_URL`.
 - **`go test ./... -race`**: no corre en Windows sin compilador C para cgo.
 - **Tests de Postgres en F1–F16**: en los fixes recientes se saltaron por no estar definida `TEST_DATABASE_URL`.
 - **Sí verificado anteriormente**: `internal/store/postgres` (suite de tests contra Postgres real con `TEST_DATABASE_URL`) e `internal/migrate` (aplicación de esquema y verificación de checksums SHA-256 en `schema_migrations`).

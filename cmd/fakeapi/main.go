@@ -34,6 +34,11 @@ func main() {
 		mpAccessToken   string
 		mpWebhookSecret string
 		mpWebhookURL    string
+		telegramAddr    string
+		batidosOutcome  string
+		snacksOutcome   string
+		callbackDelay   time.Duration
+		snacksCallback  string
 	)
 
 	flag.StringVar(&batidosAddr, "batidos-addr", "127.0.0.1:9401", "dirección para la API falsa de batidos")
@@ -49,6 +54,11 @@ func main() {
 	flag.StringVar(&mpAccessToken, "mp-access-token", "TEST-fake-token", "access token que espera el Mercado Pago falso")
 	flag.StringVar(&mpWebhookSecret, "mp-webhook-secret", "fake-webhook-secret", "secreto con el que el Mercado Pago falso firma los webhooks")
 	flag.StringVar(&mpWebhookURL, "mp-webhook-url", "", "URL completa del webhook, con el secreto de ruta (ej. http://127.0.0.1:8080/callbacks/mercadopago/<secreto>); vacía no envía avisos")
+	flag.StringVar(&telegramAddr, "telegram-addr", "127.0.0.1:9405", "dirección para el Telegram falso (apuntá TELEGRAM_BASE_URL acá para no mandar avisos reales)")
+	flag.StringVar(&batidosOutcome, "batidos-outcome", string(fakeapi.OutcomeDelivered), "qué hace la máquina de batidos tras el canje: manual, delivered, failed, stuck o lost")
+	flag.StringVar(&snacksOutcome, "snacks-outcome", string(fakeapi.OutcomeDelivered), "qué hace la máquina de snacks tras el despacho: manual, delivered, failed, stuck o lost")
+	flag.DurationVar(&callbackDelay, "callback-delay", 3*time.Second, "cuánto tarda la máquina simulada en terminar y avisar")
+	flag.StringVar(&snacksCallback, "snacks-callback-url", "", "URL completa del callback de snacks, con el secreto (ej. http://127.0.0.1:8080/callbacks/snacks/<secreto>); vacía no envía avisos")
 	flag.Parse()
 
 	logger, err := logging.NewFromEnv(os.Stdout)
@@ -62,8 +72,31 @@ func main() {
 		os.Exit(1)
 	}
 
+	batidosBehavior, err := parseBehavior(batidosOutcome, callbackDelay)
+	if err != nil {
+		logger.Error("el resultado de batidos es inválido", "flag", "-batidos-outcome", "error", err)
+		os.Exit(1)
+	}
+	snacksBehavior, err := parseBehavior(snacksOutcome, callbackDelay)
+	if err != nil {
+		logger.Error("el resultado de snacks es inválido", "flag", "-snacks-outcome", "error", err)
+		os.Exit(1)
+	}
+
 	batidosFake := fakeapi.NewBatidos(batidosKey, batidosSecret)
+	batidosFake.SetBehavior(batidosBehavior)
 	snacksFake := fakeapi.NewSnacks(snacksAccessKey, snacksSecret)
+	snacksFake.SetBehavior(snacksBehavior)
+	snacksFake.SetCallbackURL(snacksCallback)
+
+	logger.Info("máquinas simuladas",
+		"batidos_outcome", batidosBehavior.Outcome,
+		"snacks_outcome", snacksBehavior.Outcome,
+		"callback_delay", callbackDelay.String(),
+	)
+	if snacksCallback == "" {
+		logger.Warn("el falso de snacks no tiene URL de callback: los despachos no avisan a la API", "flag", "-snacks-callback-url")
+	}
 
 	if batidosGoodsID != "" {
 		batidosFake.SetDeviceGoods(batidosDeviceID, []batidos.DeviceGoods{{ID: batidosGoodsID, Listing: true}})
@@ -93,6 +126,7 @@ func main() {
 		{Addr: snacksAddr, Handler: snacksFake, ReadHeaderTimeout: 5 * time.Second, ErrorLog: errorLog},
 		{Addr: mpAddr, Handler: mpFake, ReadHeaderTimeout: 5 * time.Second, ErrorLog: errorLog},
 		{Addr: adminAddr, Handler: admin, ReadHeaderTimeout: 5 * time.Second, ErrorLog: errorLog},
+		{Addr: telegramAddr, Handler: fakeapi.NewTelegram(), ReadHeaderTimeout: 5 * time.Second, ErrorLog: errorLog},
 	}
 
 	logger.Warn("la administración del falso no tiene autenticación y sólo escucha en loopback: no la expongas fuera de esta máquina",
@@ -125,6 +159,17 @@ func main() {
 		}
 	}
 	wg.Wait()
+}
+
+func parseBehavior(outcome string, delay time.Duration) (fakeapi.Behavior, error) {
+	parsed, err := fakeapi.ParseOutcome(outcome)
+	if err != nil {
+		return fakeapi.Behavior{}, err
+	}
+	if delay < 0 {
+		return fakeapi.Behavior{}, errors.New("-callback-delay no puede ser negativo")
+	}
+	return fakeapi.Behavior{Outcome: parsed, Delay: delay}, nil
 }
 
 func requireLoopback(addr string) error {

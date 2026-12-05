@@ -25,7 +25,7 @@ func (e *Engine) SyncPendingPayments(ctx context.Context, limit int) error {
 
 	now := e.now()
 
-	pending, err := e.store.PendingPaymentIntents(ctx, now.Add(-paymentReconcileAge), limit)
+	pending, err := e.store.PendingPaymentIntents(ctx, now.Add(-e.paymentAge), limit)
 	if err != nil {
 		return err
 	}
@@ -55,7 +55,7 @@ func (e *Engine) reconcilePayment(ctx context.Context, intent store.PaymentInten
 		return err
 	}
 
-	overdue := !intent.ExpiresAt.IsZero() && now.After(intent.ExpiresAt.Add(paymentCancelGrace))
+	overdue := !intent.ExpiresAt.IsZero() && now.After(intent.ExpiresAt.Add(e.paymentGrace))
 	if charge.Status == payments.ChargePending && overdue {
 		if ctx.Err() != nil {
 			return ctx.Err()

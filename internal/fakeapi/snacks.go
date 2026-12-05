@@ -3,6 +3,7 @@ package fakeapi
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -22,10 +23,20 @@ const snacksOrdersPath = "/open/v7/order/page"
 
 const defaultSnacksDeviceCode = "snacks-dev-1"
 
+const SnacksOpShipment = "shipment"
+
+const (
+	snacksShipmentFailed    = 0
+	snacksShipmentSucceeded = 1
+
+	snacksFailureReason = "falla simulada: el producto no cayó"
+)
+
 type shipment struct {
 	paymentOrderID string
 	mid            string
 	productIDs     []string
+	lineIDs        []string
 	retailPrices   []float64
 	count          int
 	seq            int
@@ -77,12 +88,19 @@ type Snacks struct {
 	orderStatus     int
 	orderStatusName string
 	ordersEmpty     bool
+
+	callbackURL string
+	behavior    Behavior
+	faults      faults
+	callbacks   *callbackSender
 }
 
 func NewSnacks(accessKey, appSecret string) *Snacks {
 	return &Snacks{
 		accessKey: accessKey,
 		appSecret: appSecret,
+		behavior:  Behavior{Outcome: OutcomeManual},
+		callbacks: newCallbackSender(),
 		nonces:    make(map[string]time.Time),
 		shipments: make(map[string]*shipment),
 		device: deviceState{
@@ -200,6 +218,12 @@ func (o *Snacks) handleShipment(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	fault, faulted := o.faults.take(SnacksOpShipment)
+	if faulted && fault != FaultLostResponse {
+		respondSnacksFault(w, fault)
+		return
+	}
+
 	o.mu.Lock()
 	record, ok := o.shipments[req.PaymentOrderID]
 	if !ok {
@@ -214,11 +238,20 @@ func (o *Snacks) handleShipment(w http.ResponseWriter, r *http.Request) {
 		o.shipments[req.PaymentOrderID] = record
 	}
 	record.count++
+	lineIDs := make([]string, 0, len(req.Products))
 	for _, p := range req.Products {
 		record.productIDs = append(record.productIDs, p.ProductID)
+		record.lineIDs = append(record.lineIDs, p.OrderProductID)
 		record.retailPrices = append(record.retailPrices, p.ItemPricing.RetailPrice)
+		lineIDs = append(lineIDs, p.OrderProductID)
 	}
+	o.scheduleOutcomeLocked(req.PaymentOrderID, lineIDs)
 	o.mu.Unlock()
+
+	if faulted {
+		respondSnacksFault(w, fault)
+		return
+	}
 
 	respondSnacks(w, http.StatusOK, 200, "ok", map[string]any{})
 }
@@ -540,4 +573,119 @@ func respondSnacks(w http.ResponseWriter, httpStatus, code int, message string, 
 		"message": message,
 		"result":  result,
 	})
+}
+
+func (o *Snacks) SetCallbackURL(target string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.callbackURL = target
+}
+
+func (o *Snacks) SetBehavior(behavior Behavior) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+
+	o.behavior = behavior
+}
+
+func (o *Snacks) FailNext(mode FaultMode, count int) {
+	o.faults.push(SnacksOpShipment, mode, count)
+}
+
+func (o *Snacks) Callbacks() []CallbackDelivery {
+	return o.callbacks.Deliveries()
+}
+
+func (o *Snacks) WaitCallbacks() {
+	o.callbacks.Wait()
+}
+
+func (o *Snacks) SendCallback(paymentOrderID string, status int, reason string) (CallbackDelivery, error) {
+	o.mu.Lock()
+	record, ok := o.shipments[paymentOrderID]
+	if !ok {
+		o.mu.Unlock()
+		return CallbackDelivery{}, fmt.Errorf("el falso de snacks no recibió despachos para %q", paymentOrderID)
+	}
+	target := o.callbackURL
+	body := snacksCallbackBody(record, record.lineIDs, status, reason)
+	o.mu.Unlock()
+
+	if target == "" {
+		return CallbackDelivery{}, errors.New("el falso de snacks no tiene URL de callback configurada")
+	}
+	return o.callbacks.post(target, body), nil
+}
+
+func snacksCallbackBody(record *shipment, lineIDs []string, status int, reason string) map[string]any {
+	results := make([]map[string]any, 0, len(lineIDs))
+	for _, lineID := range lineIDs {
+		result := map[string]any{
+			"SubOrderNo":     record.orderNo + "-" + lineID,
+			"ThirdOrderNo":   lineID,
+			"ShipmentStatus": status,
+		}
+		if reason != "" {
+			result["ShipmentErrorReason"] = reason
+		}
+		results = append(results, result)
+	}
+
+	return map[string]any{
+		"OrderNo":             record.orderNo,
+		"PaymentOrderId":      record.paymentOrderID,
+		"Mid":                 record.mid,
+		"OrderProductResults": results,
+	}
+}
+
+func (o *Snacks) scheduleOutcomeLocked(paymentOrderID string, lineIDs []string) {
+	behavior := o.behavior
+	if behavior.Outcome == OutcomeManual || behavior.Outcome == "" {
+		return
+	}
+
+	o.callbacks.later(behavior.Delay, func() {
+		status, reason := snacksShipmentSucceeded, ""
+		if behavior.Outcome == OutcomeFailed {
+			status, reason = snacksShipmentFailed, snacksFailureReason
+		}
+
+		o.mu.Lock()
+		record, ok := o.shipments[paymentOrderID]
+		if ok && behavior.Outcome != OutcomeStuck {
+			for _, productID := range record.productIDs {
+				record.results = append(record.results, shipmentResult{productID: productID, status: status, reason: reason})
+			}
+		}
+		target := o.callbackURL
+		var body map[string]any
+		if ok {
+			body = snacksCallbackBody(record, lineIDs, status, reason)
+		}
+		o.mu.Unlock()
+
+		if !ok || target == "" || behavior.Outcome == OutcomeStuck || behavior.Outcome == OutcomeLost {
+			return
+		}
+
+		sends := 1
+		if behavior.Duplicate {
+			sends = 2
+		}
+		for i := 0; i < sends; i++ {
+			o.callbacks.post(target, body)
+		}
+	})
+}
+
+func respondSnacksFault(w http.ResponseWriter, mode FaultMode) {
+	if mode == FaultReject {
+		respondSnacks(w, http.StatusBadRequest, 40010, "rechazo simulado por el falso", nil)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain")
+	w.WriteHeader(http.StatusInternalServerError)
+	_, _ = w.Write([]byte("falla simulada por el falso"))
 }

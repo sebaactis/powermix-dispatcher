@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -52,6 +53,36 @@ func main() {
 
 	combos, comboCatalog := loadCatalog(combosPath, logger)
 
+	built, err := buildApp(cfg, combos, comboCatalog, logger, productionTimings)
+	if err != nil {
+		exitWithError(logger, "no se pudo construir el backend", "error", err)
+	}
+
+	server := newServer(envOr("HTTP_ADDR", "127.0.0.1:8080"), built.handler, logger)
+
+	serve(server, built.runner, built.engine, built.closeStore, cfg, logger)
+}
+
+type timings struct {
+	sweepInterval     time.Duration
+	lineDeadline      time.Duration
+	reconcileWindow   time.Duration
+	reconcileInterval time.Duration
+	qrExpiry          time.Duration
+	paymentAge        time.Duration
+	paymentGrace      time.Duration
+}
+
+var productionTimings = timings{sweepInterval: sweepInterval}
+
+type app struct {
+	handler    http.Handler
+	runner     *sweep.Runner
+	engine     *order.Engine
+	closeStore func()
+}
+
+func buildApp(cfg *config.Config, combos []catalog.Combo, comboCatalog *catalog.Memory, logger *slog.Logger, t timings) (*app, error) {
 	batidosClient := batidos.NewClient(cfg.BatidosBaseURL, cfg.BatidosKey, cfg.BatidosSecret)
 	snacksClient := snacks.NewClient(cfg.SnacksBaseURL, cfg.SnacksAccessKey, cfg.SnacksAppSecret)
 
@@ -59,27 +90,26 @@ func main() {
 
 	orders, closeStore, err := openStore(cfg, combos, logger)
 	if err != nil {
-		exitWithError(logger, "no se pudo preparar el store", "store", cfg.Store, "error", err)
+		return nil, fmt.Errorf("no se pudo preparar el store %q: %w", cfg.Store, err)
 	}
 
 	availability := gate.New(preflight.New(batidosClient, snacksClient, preflight.WithLogger(logger)))
 
-	engine := buildEngine(cfg, orders, machines, availability, buildNotifier(cfg, logger), logger)
+	engine := buildEngine(cfg, orders, machines, availability, buildNotifier(cfg, logger), logger, t)
 
-	runner, apiDeps := buildSweepAndAPIDeps(cfg, engine, orders, comboCatalog, logger)
+	runner, apiDeps := buildSweepAndAPIDeps(cfg, engine, orders, comboCatalog, logger, t)
 
 	tabletAPI, err := httpapi.New(apiDeps, httpapi.WithLogger(logger))
 	if err != nil {
-		logger.Error("no se pudo construir la API de la tablet", "error", err)
 		closeStore()
-		os.Exit(1)
+		return nil, fmt.Errorf("no se pudo construir la API de la tablet: %w", err)
 	}
 
 	logger.Info("backend construido",
 		"env", cfg.Env,
 		"kiosks", len(cfg.Kiosks),
 		"combos", len(combos),
-		"sweep_interval", sweepInterval.String(),
+		"sweep_interval", t.sweepInterval.String(),
 		"store", cfg.Store,
 	)
 
@@ -90,9 +120,12 @@ func main() {
 
 	mux := buildMux(cfg, engine, comboCatalog, tabletAPI, logger)
 
-	server := newServer(envOr("HTTP_ADDR", "127.0.0.1:8080"), httpapi.Wrap(mux, logger), logger)
-
-	serve(server, runner, engine, closeStore, cfg, logger)
+	return &app{
+		handler:    httpapi.Wrap(mux, logger),
+		runner:     runner,
+		engine:     engine,
+		closeStore: closeStore,
+	}, nil
 }
 
 func parseFlags() (configPath, combosPath string) {
@@ -186,7 +219,7 @@ func buildNotifier(cfg *config.Config, logger *slog.Logger) notify.Notifier {
 	return notifier
 }
 
-func buildEngine(cfg *config.Config, orders store.Store, machines map[machine.Kind]dispenser.Dispenser, availability *gate.Gate, notifier notify.Notifier, logger *slog.Logger) *order.Engine {
+func buildEngine(cfg *config.Config, orders store.Store, machines map[machine.Kind]dispenser.Dispenser, availability *gate.Gate, notifier notify.Notifier, logger *slog.Logger, t timings) *order.Engine {
 	engineOpts := []order.Option{
 		order.WithLogger(logger),
 		order.WithNotifier(notifier),
@@ -194,6 +227,12 @@ func buildEngine(cfg *config.Config, orders store.Store, machines map[machine.Ki
 		order.WithBackgroundErrors(func(orderID string, err error) {
 			logger.Error("el despacho en segundo plano terminó con error", "order_id", orderID, "error", err)
 		}),
+		order.WithLineDeadline(t.lineDeadline),
+		order.WithReconcileWindow(t.reconcileWindow),
+		order.WithReconcileInterval(t.reconcileInterval),
+		order.WithQRExpiry(t.qrExpiry),
+		order.WithPaymentReconcileAge(t.paymentAge),
+		order.WithPaymentCancelGrace(t.paymentGrace),
 	}
 
 	if cfg.MercadoPagoEnabled() {
@@ -204,8 +243,8 @@ func buildEngine(cfg *config.Config, orders store.Store, machines map[machine.Ki
 	return order.New(orders, machines, engineOpts...)
 }
 
-func buildSweepAndAPIDeps(cfg *config.Config, engine *order.Engine, orders store.Store, comboCatalog *catalog.Memory, logger *slog.Logger) (*sweep.Runner, httpapi.Deps) {
-	runnerOpts := []sweep.Option{sweep.WithInterval(sweepInterval), sweep.WithLimit(sweepLimit)}
+func buildSweepAndAPIDeps(cfg *config.Config, engine *order.Engine, orders store.Store, comboCatalog *catalog.Memory, logger *slog.Logger, t timings) (*sweep.Runner, httpapi.Deps) {
+	runnerOpts := []sweep.Option{sweep.WithInterval(t.sweepInterval), sweep.WithLimit(sweepLimit)}
 	apiDeps := httpapi.Deps{
 		Catalog:      comboCatalog,
 		OrderCreator: engine,
