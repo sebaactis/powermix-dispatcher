@@ -51,6 +51,8 @@ type Engine struct {
 	payments          payments.Gateway
 	paymentProvider   string
 	qrExpiry          time.Duration
+	paymentAge        time.Duration
+	paymentGrace      time.Duration
 	background        func(task func())
 	backgroundErrors  func(orderID string, err error)
 	logger            *slog.Logger
@@ -72,6 +74,8 @@ func New(st store.Store, machines map[machine.Kind]dispenser.Dispenser, opts ...
 		maxAttempts:       defaultMaxAttempts,
 		newID:             newRandomID,
 		qrExpiry:          defaultQRExpiry,
+		paymentAge:        paymentReconcileAge,
+		paymentGrace:      paymentCancelGrace,
 		background:        func(task func()) { go task() },
 	}
 
@@ -153,6 +157,22 @@ func WithQRExpiry(d time.Duration) Option {
 	return func(engine *Engine) {
 		if d > 0 {
 			engine.qrExpiry = d
+		}
+	}
+}
+
+func WithPaymentReconcileAge(d time.Duration) Option {
+	return func(engine *Engine) {
+		if d > 0 {
+			engine.paymentAge = d
+		}
+	}
+}
+
+func WithPaymentCancelGrace(d time.Duration) Option {
+	return func(engine *Engine) {
+		if d > 0 {
+			engine.paymentGrace = d
 		}
 	}
 }
